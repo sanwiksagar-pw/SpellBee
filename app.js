@@ -14,6 +14,15 @@ let timeRemaining = 300;
 let timerInterval = null;
 let musicStarted = false;
 
+// ============================================
+// ANALYTICS SETUP
+// ============================================
+let analytics = null;
+let currentLevelId = null;
+let levelStartTime = 0;
+let wordAttempts = 0;
+let sessionStartTime = 0;
+
 // Sound Effects - Using actual audio URLs (you can replace with your own audio files)
 const correctSound = new Audio();
 correctSound.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
@@ -81,6 +90,14 @@ function hideHomeScreen() {
     homeScreen.style.display = 'none';
     gameContainer.style.display = 'flex';
     startBackgroundMusic();
+    
+    // Initialize analytics when game starts
+    if (!analytics) {
+        analytics = new AnalyticsManager();
+        analytics.initialize('spelling_bee_game', 'session_' + Date.now());
+        sessionStartTime = Date.now();
+        console.log('[Analytics] Game session started');
+    }
 }
 
 // Custom Confirm Dialog
@@ -153,6 +170,20 @@ function loadLevel(level) {
     currentWord = '';
     foundWords.clear();
     score = 0;
+    
+    // Analytics: Start tracking new level
+    if (analytics) {
+        currentLevelId = 'level_' + level;
+        analytics.startLevel(currentLevelId);
+        levelStartTime = Date.now();
+        wordAttempts = 0;
+        
+        // Track initial metrics
+        analytics.addRawMetric('level_number', level);
+        analytics.addRawMetric('target_score', targetScore);
+        analytics.addRawMetric('time_limit', levelData.timeLimit);
+        analytics.addRawMetric('center_letter', centerLetter);
+    }
     
     // Update UI
     currentLevelElement.textContent = `Level ${level}`;
@@ -282,6 +313,32 @@ function submitWord() {
         
         const isPangram = allLetters.every(letter => currentWord.includes(letter));
         
+        // Analytics: Track successful word submission
+        if (analytics && currentLevelId) {
+            wordAttempts++;
+            const wordTime = Date.now() - levelStartTime;
+            analytics.recordTask(
+                currentLevelId,
+                'word_' + wordAttempts + '_' + currentWord.toLowerCase(),
+                `Word: ${currentWord} (${currentWord.length} letters${isPangram ? ', PANGRAM' : ''})`,
+                'valid',
+                'valid',
+                wordTime,
+                points
+            );
+            
+            // Update analytics metrics
+            analytics.addRawMetric('words_found', foundWords.size);
+            analytics.addRawMetric('current_score', score);
+            analytics.addRawMetric('last_word', currentWord);
+            analytics.addRawMetric('last_word_points', points);
+            if (isPangram) {
+                analytics.addRawMetric('pangrams_found', Array.from(foundWords).filter(w => 
+                    allLetters.every(letter => w.includes(letter))
+                ).length);
+            }
+        }
+        
         if (isPangram) {
             showMessage(`🌟 SUPER! Pangram! +${points}!`, 'success');
         } else if (!validWord) {
@@ -301,6 +358,22 @@ function submitWord() {
         showMessage('Not in word list', 'error');
         playSound(incorrectSound);
         shakeWordDisplay();
+        
+        // Analytics: Track failed word attempt
+        if (analytics && currentLevelId) {
+            wordAttempts++;
+            const wordTime = Date.now() - levelStartTime;
+            analytics.recordTask(
+                currentLevelId,
+                'word_attempt_' + wordAttempts,
+                `Invalid word attempt: ${currentWord}`,
+                'valid',
+                'invalid',
+                wordTime,
+                0
+            );
+            analytics.addRawMetric('failed_attempts', wordAttempts - foundWords.size);
+        }
     }
     
     currentWord = '';
@@ -395,6 +468,24 @@ function handleTimeUp() {
     modalTitle.textContent = '⏰ Time\'s Up!';
     modalMessage.textContent = `You scored ${score} out of ${targetScore} points.`;
     
+    const levelSuccess = score >= targetScore;
+    
+    // Analytics: Track level completion (time up)
+    if (analytics && currentLevelId) {
+        const totalTime = Date.now() - levelStartTime;
+        const xp = calculateLevelXP(levelSuccess, totalTime);
+        
+        analytics.addRawMetric('completion_reason', 'time_up');
+        analytics.addRawMetric('final_score', score);
+        analytics.addRawMetric('score_percentage', Math.round((score / targetScore) * 100));
+        analytics.endLevel(currentLevelId, levelSuccess, totalTime, xp);
+        
+        if (currentLevel >= 10 || !levelSuccess) {
+            // Submit report if game over or level failed
+            analytics.submitReport();
+        }
+    }
+    
     if (score >= targetScore) {
         document.getElementById('modal-next').style.display = 'inline-block';
     } else {
@@ -410,6 +501,35 @@ function checkLevelComplete() {
            nextLevelBtn.classList.add('pulse');
         }
     }
+}
+
+// Calculate XP for level completion
+function calculateLevelXP(success, timeTakenMs) {
+    if (!success) return 0;
+    
+    const baseXP = 100;
+    
+    // Time bonus: faster completion = more bonus (max 50 XP)
+    const targetTime = 300000; // 5 minutes in ms
+    const timeBonus = Math.max(0, Math.min(50, Math.floor((targetTime - timeTakenMs) / 10000)));
+    
+    // Score bonus: exceeding target score
+    const scoreBonus = Math.max(0, (score - targetScore) * 5);
+    
+    // Level difficulty multiplier
+    const difficultyMultiplier = 1 + (currentLevel - 1) * 0.1;
+    
+    const totalXP = Math.floor((baseXP + timeBonus + scoreBonus) * difficultyMultiplier);
+    
+    console.log('[Analytics] XP Calculation:', {
+        baseXP,
+        timeBonus,
+        scoreBonus,
+        difficultyMultiplier,
+        totalXP
+    });
+    
+    return totalXP;
 }
 
 function resetLevel() {
@@ -430,10 +550,35 @@ function resetLevel() {
 
 function loadNextLevel() {
     if (currentLevel < 10) {
+        // Analytics: Track level completion before moving to next
+        if (analytics && currentLevelId) {
+            const totalTime = Date.now() - levelStartTime;
+            const xp = calculateLevelXP(true, totalTime);
+            
+            analytics.addRawMetric('completion_reason', 'manual_next');
+            analytics.addRawMetric('final_score', score);
+            analytics.addRawMetric('score_percentage', Math.round((score / targetScore) * 100));
+            analytics.endLevel(currentLevelId, true, totalTime, xp);
+        }
+        
         loadLevel(currentLevel + 1);
         modal.classList.remove('show');
         nextLevelBtn.disabled = true;
     } else {
+        // Analytics: Track final level completion and submit report
+        if (analytics && currentLevelId) {
+            const totalTime = Date.now() - levelStartTime;
+            const xp = calculateLevelXP(true, totalTime);
+            
+            analytics.addRawMetric('completion_reason', 'game_completed');
+            analytics.addRawMetric('final_score', score);
+            analytics.addRawMetric('all_levels_completed', true);
+            analytics.endLevel(currentLevelId, true, totalTime, xp);
+            
+            console.log('[Analytics] Full Game Report:', analytics.getReportData());
+            analytics.submitReport();
+        }
+        
         modalTitle.textContent = '🎊 YOU WON!';
         modalMessage.textContent = 'You completed all 10 levels!';
         document.getElementById('modal-next').style.display = 'none';
@@ -541,6 +686,22 @@ document.addEventListener('keydown', (e) => {
     } else if (e.key === ' ') {
         e.preventDefault();
         shuffleLetters();
+    }
+});
+
+// Track abandoned sessions
+window.addEventListener('beforeunload', () => {
+    if (analytics && currentLevelId && levelStartTime > 0) {
+        const level = analytics._getLevelById(currentLevelId);
+        if (level && !level.successful) {
+            const timeTaken = Date.now() - levelStartTime;
+            analytics.addRawMetric('completion_reason', 'abandoned');
+            analytics.addRawMetric('final_score', score);
+            analytics.addRawMetric('time_remaining', timeRemaining);
+            analytics.endLevel(currentLevelId, false, timeTaken, 0);
+            analytics.submitReport();
+            console.log('[Analytics] Session ended (abandoned)');
+        }
     }
 });
 
