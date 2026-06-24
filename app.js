@@ -1,3 +1,84 @@
+// ============================================
+// PROGRESS SAVE BRIDGE
+// ============================================
+const PROGRESS_STORAGE_KEY = 'spellbee_progress';
+
+function readUserInfo() {
+    try {
+        return window.userInfo || null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function loadHighestLevelPlayed() {
+    // Priority 1: window.BACKEND_PAYLOAD (blackhole-style injection)
+    try {
+        const bp = window.BACKEND_PAYLOAD;
+        if (bp && bp.userId && bp.gameId) {
+            const hlp = typeof bp.highestLevelPlayed === 'number' ? bp.highestLevelPlayed : 1;
+            saveHighestLevelPlayed(hlp, bp.userId, bp.gameId);
+            console.log('[ProgressBridge] BACKEND_PAYLOAD — highestLevelPlayed:', hlp);
+            return Math.max(1, hlp);
+        }
+    } catch (e) { /* ignore */ }
+
+    // Priority 2: window.userInfo (legacy RN injection)
+    const userInfo = readUserInfo();
+    if (userInfo) {
+        const userId = userInfo.UserID || userInfo.userId || '';
+        const gameId = userInfo.GameID || userInfo.gameId || '';
+        const hlp = typeof userInfo.highestLevelPlayed === 'number'
+            ? userInfo.highestLevelPlayed
+            : parseInt(userInfo.highestLevelPlayed, 10) || 1;
+        if (userId && gameId && hlp >= 1) {
+            saveHighestLevelPlayed(hlp, userId, gameId);
+            console.log('[ProgressBridge] WebView userInfo — highestLevelPlayed:', hlp);
+            return hlp;
+        }
+    }
+
+    // Priority 3: localStorage fallback
+    try {
+        const raw = localStorage.getItem(PROGRESS_STORAGE_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (typeof parsed.highestLevelPlayed === 'number' && parsed.highestLevelPlayed >= 1) {
+                console.log('[ProgressBridge] localStorage — highestLevelPlayed:', parsed.highestLevelPlayed);
+                return parsed.highestLevelPlayed;
+            }
+        }
+    } catch (e) { /* ignore */ }
+
+    console.log('[ProgressBridge] No saved progress — starting at level 1');
+    return 1;
+}
+
+function saveHighestLevelPlayed(level, userId, gameId) {
+    try {
+        const bp = window.BACKEND_PAYLOAD;
+        const userInfo = readUserInfo();
+        const resolvedUserId = userId || bp?.userId || userInfo?.UserID || userInfo?.userId || '';
+        const resolvedGameId = gameId || bp?.gameId || userInfo?.GameID || userInfo?.gameId || 'spellbee';
+        const data = {
+            highestLevelPlayed: level,
+            userId: resolvedUserId,
+            gameId: resolvedGameId,
+            lastUpdated: Date.now()
+        };
+        localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(data));
+        console.log('[ProgressBridge] Saved highestLevelPlayed:', level);
+
+        // Post progress update back to React Native host (matches blackhole pattern)
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+                type: 'PROGRESS_UPDATE',
+                payload: data
+            }));
+        }
+    } catch (e) { /* storage unavailable */ }
+}
+
 // Game State
 let gameData = null;
 let dictionary = null;
@@ -537,10 +618,11 @@ function resetLevel() {
         'Reset Game',
         'Are you sure? This will reset ALL progress and start from Level 1.',
         () => {
-            // Clear all localStorage
+            // Clear all localStorage (level state + progress save)
             for (let i = 1; i <= 10; i++) {
                 localStorage.removeItem(`spellbee_level_${i}`);
             }
+            localStorage.removeItem(PROGRESS_STORAGE_KEY);
             // Reset to level 1
             currentLevel = 1;
             loadLevel(1);
@@ -560,8 +642,12 @@ function loadNextLevel() {
             analytics.addRawMetric('score_percentage', Math.round((score / targetScore) * 100));
             analytics.endLevel(currentLevelId, true, totalTime, xp);
         }
-        
-        loadLevel(currentLevel + 1);
+
+        // Save progress: next level becomes the new highest level played
+        const nextLevel = currentLevel + 1;
+        saveHighestLevelPlayed(nextLevel);
+
+        loadLevel(nextLevel);
         modal.classList.remove('show');
         nextLevelBtn.disabled = true;
     } else {
@@ -635,6 +721,8 @@ function pulseScore() {
 // Event Listeners
 document.getElementById('play-btn').addEventListener('click', () => {
     hideHomeScreen();
+    // Resolve starting level from saved progress
+    currentLevel = loadHighestLevelPlayed();
     loadGameData();
 });
 
